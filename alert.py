@@ -63,7 +63,68 @@ def save_state(st):
     os.replace(tmp, STATE)
 
 
+# 只用 A股分析专属的飞书群；跷跷板群（~/.seesaw_feishu.json）只放 seesaw-monitor 内容，不能共用（用户 2026-12-02 要求）
+FEISHU_CONF = [os.path.expanduser("~/.a_share_feishu.json")]
+
+
+def html_to_md(html: str) -> str:
+    """把 table() 生成的 HTML 转成飞书卡片 markdown"""
+    import re
+    out = []
+    for p in re.findall(r"<p[^>]*>(.*?)</p>", html, flags=re.S):
+        txt = re.sub(r"<a [^>]*>(.*?)</a>", r"\1", p)
+        out.append(re.sub(r"<[^>]+>", "", txt).strip())
+    rows = re.findall(r"<tr>(.*?)</tr>", html, flags=re.S)
+    lines = []
+    for r in rows:
+        cells = [re.sub(r"<[^>]+>", "", c).strip() for c in re.findall(r"<td[^>]*>(.*?)</td>", r, flags=re.S)]
+        if len(cells) >= 6:
+            color = "red" if "买入" in cells[1] else "green"
+            lines.append(f"**{cells[0]}**　<font color='{color}'>**{cells[1]}**</font>　价格 {cells[2]}\n"
+                         f"建议：{cells[3]}　|　{cells[4]}\n依据：{cells[5]}")
+    body = (out[0] + "\n\n" if out else "") + "\n\n".join(lines)
+    if len(out) > 1:
+        body += f"\n\n<font color='grey'>{out[-1]}</font>"
+    return body
+
+
+def send_feishu(subject: str, html: str, dry=False):
+    """飞书群机器人（仅 ~/.a_share_feishu.json，A股分析专属群）。未配置返回 None → 退回邮件"""
+    import base64, hashlib, hmac, time as _t
+    import requests
+    path = next((p for p in FEISHU_CONF if os.path.exists(p)), None)
+    if not path:
+        return None
+    cfg = load_json(path, {})
+    md = html_to_md(html)
+    if dry:
+        print(f"[feishu] DRY：{subject}\n{md}")
+        return False
+    payload = {"msg_type": "interactive", "card": {
+        "header": {"title": {"tag": "plain_text", "content": subject},
+                   "template": "red" if "买入" in subject else "green" if "卖出" in subject else "blue"},
+        "elements": [{"tag": "markdown", "content": md},
+                     {"tag": "action", "actions": [{"tag": "button", "type": "primary",
+                                                    "text": {"tag": "plain_text", "content": "打开 A股分析"},
+                                                    "url": APP_URL}]}]}}
+    if cfg.get("secret"):
+        ts = str(int(_t.time()))
+        payload["timestamp"] = ts
+        payload["sign"] = base64.b64encode(hmac.new(f"{ts}\n{cfg['secret']}".encode(), digestmod=hashlib.sha256).digest()).decode()
+    sess = requests.Session()
+    sess.trust_env = False
+    r = sess.post(cfg["webhook"], json=payload, timeout=15).json()
+    if r.get("code", r.get("StatusCode", 0)) != 0:
+        raise RuntimeError(f"飞书返回错误：{r}")
+    print(f"[feishu] 已发送：{subject}")
+    return True
+
+
 def send_email(subject: str, html: str, dry=False):
+    """优先飞书；未配置飞书时走 Gmail 邮件（国内直连 Gmail SMTP 不通，开 VPN 也常被拦）"""
+    r = send_feishu(subject, html, dry)
+    if r is not None:
+        return r
     conf = load_json(CONF, {})
     pw = os.environ.get("GMAIL_APP_PASSWORD", "")
     if dry or not (conf.get("sender") and conf.get("recipient") and pw):
@@ -217,7 +278,7 @@ def main(dry=False, test=False):
     # 指数：收盘后拿到当日完整日线才确认
     if "csi2000" in vals and t > time(15, 5) and not day.get("csi2000", {}).get("confirm"):
         try:
-            hmm = os.path.expanduser("~/Desktop/工作/HMM/results/ASHARE.pkl")
+            hmm = os.path.expanduser("~/HMM/results/ASHARE.pkl")
             res = pickle.load(open(hmm if os.path.exists(hmm) else os.path.join(HERE, "data", "ASHARE.pkl"), "rb"))
             hist = a_share.extend_recent(res["hist"])
             d = hist["csi2000"].rename(columns={"amount": "vol"}).dropna(subset=["open", "close"])
@@ -251,7 +312,7 @@ def summary(dry=False):
     vals = validated()
     q = fetch_quotes_with_vol(stocks.STOCKS)
     rows = []
-    hmm = os.path.expanduser("~/Desktop/工作/HMM/results/ASHARE.pkl")
+    hmm = os.path.expanduser("~/HMM/results/ASHARE.pkl")
     res = pickle.load(open(hmm if os.path.exists(hmm) else os.path.join(HERE, "data", "ASHARE.pkl"), "rb"))
     d = a_share.extend_recent(res["hist"])["csi2000"].rename(columns={"amount": "vol"}).dropna(subset=["open", "close"])
     name, rule, vd = vals["csi2000"]
