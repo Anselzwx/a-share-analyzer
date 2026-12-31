@@ -32,16 +32,27 @@ def valuation():
             print(name, "PE 失败", type(e).__name__, str(e)[:80])
     ebs = None
     try:
-        b = ak.stock_ebs_lg()
-        b["日期"] = pd.to_datetime(b["日期"])
-        b = b.set_index("日期")
+        b = ebs_raw()
         s = b["股债利差"].dropna()
         w = s[s.index >= s.index[-1] - pd.DateOffset(years=10)]
-        ebs = dict(date=str(s.index[-1].date()), v=float(s.iloc[-1] * 100), ma=float(b["股债利差均线"].dropna().iloc[-1] * 100),
+        ebs = dict(date=str(s.index[-1].date()), v=float(s.iloc[-1] * 100), ma=float(s.rolling(1250).mean().iloc[-1] * 100),
                    pct=float((w < s.iloc[-1]).mean() * 100), series=w * 100)
     except Exception as e:
         print("股债利差失败", type(e).__name__, str(e)[:80])
     return out, ebs
+
+
+def ebs_raw():
+    """乐咕乐股 股债利差（沪深300）。2026-12 起接口不再返回均线字段，akshare 的 stock_ebs_lg 因此报错；
+    直接取原始数据，均线自己算：5 年（1250 交易日）滚动均值，与旧字段一致（2026-11-30 旧 6.173 vs 6.172）"""
+    import requests
+    from akshare.stock_feature.stock_a_indicator import get_cookie_csrf, get_token_lg
+    url = "https://legulegu.com/api/stockdata/equity-bond-spread"
+    r = requests.get(url, params={"token": get_token_lg(), "code": "000300.SH"}, timeout=30,
+                     **get_cookie_csrf(url="https://legulegu.com/stockdata/equity-bond-spread"))
+    d = pd.DataFrame(r.json()["data"])
+    d["日期"] = pd.to_datetime(d["date"])
+    return d.set_index("日期").rename(columns={"peSpread": "股债利差"})[["股债利差"]].astype(float)
 
 
 def hmm_state():
